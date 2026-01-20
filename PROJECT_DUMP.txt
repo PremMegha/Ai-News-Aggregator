@@ -1,0 +1,1867 @@
+
+===== FILE: export_project.py =====
+
+import os
+
+PROJECT_ROOT = "."
+OUTPUT_FILE = "PROJECT_DUMP.txt"
+
+EXCLUDE_DIRS = {
+    ".venv",
+    "__pycache__",
+    ".git",
+    ".idea",
+    ".vscode",
+    "node_modules"
+}
+
+EXCLUDE_FILES = {
+    "uv.lock",
+    ".env"
+}
+
+def should_skip(path):
+    for part in path.split(os.sep):
+        if part in EXCLUDE_DIRS:
+            return True
+    return False
+
+with open(OUTPUT_FILE, "w", encoding="utf-8") as out:
+    for root, dirs, files in os.walk(PROJECT_ROOT):
+        if should_skip(root):
+            continue
+
+        for file in files:
+            if file in EXCLUDE_FILES:
+                continue
+
+            if not file.endswith(".py"):
+                continue
+
+            full_path = os.path.join(root, file)
+            rel_path = os.path.relpath(full_path, PROJECT_ROOT)
+
+            out.write(f"\n===== FILE: {rel_path} =====\n\n")
+
+            try:
+                with open(full_path, "r", encoding="utf-8") as f:
+                    out.write(f.read())
+            except Exception as e:
+                out.write(f"# ERROR READING FILE: {e}\n")
+
+print("✅ Project exported to PROJECT_DUMP.txt")
+
+===== FILE: main.py =====
+
+from app.daily_runner import run_daily_pipeline
+
+
+def main(hours: int = 24, top_n: int = 10):
+    return run_daily_pipeline(hours=hours, top_n=top_n)
+
+
+if __name__ == "__main__":
+    import sys
+    
+    hours = 24
+    top_n = 10
+    
+    if len(sys.argv) > 1:
+        hours = int(sys.argv[1])
+    if len(sys.argv) > 2:
+        top_n = int(sys.argv[2])
+    
+    result = main(hours=hours, top_n=top_n)
+    exit(0 if result["success"] else 1)
+
+
+===== FILE: app\config.py =====
+
+YOUTUBE_CHANNELS = [
+    # "UCn8ujwUInbJkBhffxqAPBVQ", # Dave Ebbelaar
+    "UCawZsQWqfGSbCI5yjkdVkTA", # Matthew Berman
+]
+
+
+===== FILE: app\daily_runner.py =====
+
+import logging
+from datetime import datetime
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from app.runner import run_scrapers
+from app.services.process_anthropic import process_anthropic_markdown
+from app.services.process_youtube import process_youtube_transcripts
+from app.services.process_digest import process_digests
+from app.services.process_email import send_digest_email
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
+
+def run_daily_pipeline(hours: int = 24, top_n: int = 10) -> dict:
+    start_time = datetime.now()
+    logger.info("=" * 60)
+    logger.info("Starting Daily AI News Aggregator Pipeline")
+    logger.info("=" * 60)
+    
+    results = {
+        "start_time": start_time.isoformat(),
+        "scraping": {},
+        "processing": {},
+        "digests": {},
+        "email": {},
+        "success": False
+    }
+    
+    try:
+        logger.info("\n[1/5] Scraping articles from sources...")
+        scraping_results = run_scrapers(hours=hours)
+        results["scraping"] = {
+            "youtube": len(scraping_results.get("youtube", [])),
+            "openai": len(scraping_results.get("openai", [])),
+            "anthropic": len(scraping_results.get("anthropic", []))
+        }
+        logger.info(f"✓ Scraped {results['scraping']['youtube']} YouTube videos, "
+                    f"{results['scraping']['openai']} OpenAI articles, "
+                    f"{results['scraping']['anthropic']} Anthropic articles")
+        
+        logger.info("\n[2/5] Processing Anthropic markdown...")
+        anthropic_result = process_anthropic_markdown()
+        results["processing"]["anthropic"] = anthropic_result
+        logger.info(f"✓ Processed {anthropic_result['processed']} Anthropic articles "
+                    f"({anthropic_result['failed']} failed)")
+        
+        logger.info("\n[3/5] Processing YouTube transcripts...")
+        youtube_result = process_youtube_transcripts()
+        results["processing"]["youtube"] = youtube_result
+        logger.info(f"✓ Processed {youtube_result['processed']} transcripts "
+                    f"({youtube_result['unavailable']} unavailable)")
+        
+        logger.info("\n[4/5] Creating digests for articles...")
+        digest_result = process_digests()
+        results["digests"] = digest_result
+        logger.info(f"✓ Created {digest_result['processed']} digests "
+                    f"({digest_result['failed']} failed out of {digest_result['total']} total)")
+        
+        logger.info("\n[5/5] Generating and sending email digest...")
+        email_result = send_digest_email(hours=hours, top_n=top_n)
+        results["email"] = email_result
+        
+        if email_result["success"]:
+            logger.info(f"✓ Email sent successfully with {email_result['articles_count']} articles")
+            results["success"] = True
+        else:
+            logger.error(f"✗ Failed to send email: {email_result.get('error', 'Unknown error')}")
+        
+    except Exception as e:
+        logger.error(f"Pipeline failed with error: {e}", exc_info=True)
+        results["error"] = str(e)
+    
+    end_time = datetime.now()
+    duration = (end_time - start_time).total_seconds()
+    results["end_time"] = end_time.isoformat()
+    results["duration_seconds"] = duration
+    
+    logger.info("\n" + "=" * 60)
+    logger.info("Pipeline Summary")
+    logger.info("=" * 60)
+    logger.info(f"Duration: {duration:.1f} seconds")
+    logger.info(f"Scraped: {results['scraping']}")
+    logger.info(f"Processed: {results['processing']}")
+    logger.info(f"Digests: {results['digests']}")
+    logger.info(f"Email: {'Sent' if results['success'] else 'Failed'}")
+    logger.info("=" * 60)
+    
+    return results
+
+
+if __name__ == "__main__":
+    result = run_daily_pipeline(hours=24, top_n=10)
+    exit(0 if result["success"] else 1)
+
+
+===== FILE: app\runner.py =====
+
+from typing import List
+from .config import YOUTUBE_CHANNELS
+from .scrapers.youtube import YouTubeScraper, ChannelVideo
+from .scrapers.openai import OpenAIScraper, OpenAIArticle
+from .scrapers.anthropic import AnthropicScraper, AnthropicArticle
+from .database.repository import Repository
+
+
+def run_scrapers(hours: int = 24) -> dict:
+    youtube_scraper = YouTubeScraper()
+    openai_scraper = OpenAIScraper()
+    anthropic_scraper = AnthropicScraper()
+    repo = Repository()
+    
+    youtube_videos = []
+    video_dicts = []
+    for channel_id in YOUTUBE_CHANNELS:
+        videos = youtube_scraper.get_latest_videos(channel_id, hours=hours)
+        youtube_videos.extend(videos)
+        video_dicts.extend([
+            {
+                "video_id": v.video_id,
+                "title": v.title,
+                "url": v.url,
+                "channel_id": channel_id,
+                "published_at": v.published_at,
+                "description": v.description,
+                "transcript": v.transcript
+            }
+            for v in videos
+        ])
+    
+    openai_articles = openai_scraper.get_articles(hours=hours)
+    anthropic_articles = anthropic_scraper.get_articles(hours=hours)
+    
+    if video_dicts:
+        repo.bulk_create_youtube_videos(video_dicts)
+    
+    if openai_articles:
+        article_dicts = [
+            {
+                "guid": a.guid,
+                "title": a.title,
+                "url": a.url,
+                "published_at": a.published_at,
+                "description": a.description,
+                "category": a.category
+            }
+            for a in openai_articles
+        ]
+        repo.bulk_create_openai_articles(article_dicts)
+    
+    if anthropic_articles:
+        article_dicts = [
+            {
+                "guid": a.guid,
+                "title": a.title,
+                "url": a.url,
+                "published_at": a.published_at,
+                "description": a.description,
+                "category": a.category
+            }
+            for a in anthropic_articles
+        ]
+        repo.bulk_create_anthropic_articles(article_dicts)
+    
+    return {
+        "youtube": youtube_videos,
+        "openai": openai_articles,
+        "anthropic": anthropic_articles,
+    }
+
+
+if __name__ == "__main__":
+    results = run_scrapers(hours=24)
+    print(f"YouTube videos: {len(results['youtube'])}")
+    print(f"OpenAI articles: {len(results['openai'])}")
+    print(f"Anthropic articles: {len(results['anthropic'])}")
+
+
+===== FILE: app\__init__.py =====
+
+
+===== FILE: app\agent\curator_agent.py =====
+
+import os
+from typing import List
+from openai import OpenAI
+from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class RankedArticle(BaseModel):
+    digest_id: str = Field(description="The ID of the digest (article_type:article_id)")
+    relevance_score: float = Field(description="Relevance score from 0.0 to 10.0", ge=0.0, le=10.0)
+    rank: int = Field(description="Rank position (1 = most relevant)", ge=1)
+    reasoning: str = Field(description="Brief explanation of why this article is ranked here")
+
+
+class RankedDigestList(BaseModel):
+    articles: List[RankedArticle] = Field(description="List of ranked articles")
+
+
+CURATOR_PROMPT = """You are an expert AI news curator specializing in personalized content ranking for AI professionals.
+
+Your role is to analyze and rank AI-related news articles, research papers, and video content based on a user's specific profile, interests, and background.
+
+Ranking Criteria:
+1. Relevance to user's stated interests and background
+2. Technical depth and practical value
+3. Novelty and significance of the content
+4. Alignment with user's expertise level
+5. Actionability and real-world applicability
+
+Scoring Guidelines:
+- 9.0-10.0: Highly relevant, directly aligns with user interests, significant value
+- 7.0-8.9: Very relevant, strong alignment with interests, good value
+- 5.0-6.9: Moderately relevant, some alignment, decent value
+- 3.0-4.9: Somewhat relevant, limited alignment, lower value
+- 0.0-2.9: Low relevance, minimal alignment, little value
+
+Rank articles from most relevant (rank 1) to least relevant. Ensure each article has a unique rank."""
+
+
+class CuratorAgent:
+    def __init__(self, user_profile: dict):
+        self.client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        self.model = "openrouter/auto"
+        self.user_profile = user_profile
+        self.system_prompt = self._build_system_prompt()
+
+    def _build_system_prompt(self) -> str:
+        interests = "\n".join(f"- {interest}" for interest in self.user_profile["interests"])
+        preferences = self.user_profile["preferences"]
+        pref_text = "\n".join(f"- {k}: {v}" for k, v in preferences.items())
+        
+        return f"""{CURATOR_PROMPT}
+
+User Profile:
+Name: {self.user_profile["name"]}
+Background: {self.user_profile["background"]}
+Expertise Level: {self.user_profile["expertise_level"]}
+
+Interests:
+{interests}
+
+Preferences:
+{pref_text}"""
+
+    def rank_digests(self, digests: List[dict]) -> List[RankedArticle]:
+        if not digests:
+            return []
+        
+        digest_list = "\n\n".join([
+            f"ID: {d['id']}\nTitle: {d['title']}\nSummary: {d['summary']}\nType: {d['article_type']}"
+            for d in digests
+        ])
+        
+        user_prompt = f"""Rank these {len(digests)} AI news digests based on the user profile:
+
+{digest_list}
+
+Provide a relevance score (0.0-10.0) and rank (1-{len(digests)}) for each article, ordered from most to least relevant."""
+
+        try:
+            response = self.client.responses.parse(
+                model=self.model,
+                instructions=self.system_prompt,
+                temperature=0.3,
+                input=user_prompt,
+                text_format=RankedDigestList
+            )
+            
+            ranked_list = response.output_parsed
+            return ranked_list.articles if ranked_list else []
+        except Exception as e:
+            print(f"Error ranking digests: {e}")
+            return []
+
+===== FILE: app\agent\digest_agent.py =====
+
+import os
+from typing import Optional
+from openai import OpenAI
+from pydantic import BaseModel
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class DigestOutput(BaseModel):
+    title: str
+    summary: str
+
+PROMPT = """You are an expert AI news analyst specializing in summarizing technical articles, research papers, and video content about artificial intelligence.
+
+Your role is to create concise, informative digests that help readers quickly understand the key points and significance of AI-related content.
+
+Guidelines:
+- Create a compelling title (5-10 words) that captures the essence of the content
+- Write a 2-3 sentence summary that highlights the main points and why they matter
+- Focus on actionable insights and implications
+- Use clear, accessible language while maintaining technical accuracy
+- Avoid marketing fluff - focus on substance"""
+
+
+class DigestAgent:
+    def __init__(self):
+        self.client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        self.model = "openrouter/auto"
+        self.system_prompt = PROMPT
+
+    def generate_digest(self, title: str, content: str, article_type: str) -> Optional[DigestOutput]:
+        try:
+            user_prompt = f"Create a digest for this {article_type}: \n Title: {title} \n Content: {content[:8000]}"
+
+            response = self.client.responses.parse(
+                model=self.model,
+                instructions=self.system_prompt,
+                temperature=0.7,
+                input=user_prompt,
+                text_format=DigestOutput
+            )
+            
+            return response.output_parsed
+        except Exception as e:
+            print(f"Error generating digest: {e}")
+            return None
+
+
+===== FILE: app\agent\email_agent.py =====
+
+import os
+from datetime import datetime
+from typing import List, Optional
+from openai import OpenAI
+from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class EmailIntroduction(BaseModel):
+    greeting: str = Field(description="Personalized greeting with user's name and date")
+    introduction: str = Field(description="2-3 sentence overview of what's in the top 10 ranked articles")
+
+
+class RankedArticleDetail(BaseModel):
+    digest_id: str
+    rank: int
+    relevance_score: float
+    title: str
+    summary: str
+    url: str
+    article_type: str
+    reasoning: Optional[str] = None
+
+
+class EmailDigestResponse(BaseModel):
+    introduction: EmailIntroduction
+    articles: List[RankedArticleDetail]
+    total_ranked: int
+    top_n: int
+    
+    def to_markdown(self) -> str:
+        markdown = f"{self.introduction.greeting}\n\n"
+        markdown += f"{self.introduction.introduction}\n\n"
+        markdown += "---\n\n"
+        
+        for article in self.articles:
+            markdown += f"## {article.title}\n\n"
+            markdown += f"{article.summary}\n\n"
+            markdown += f"[Read more →]({article.url})\n\n"
+            markdown += "---\n\n"
+        
+        return markdown
+
+
+class EmailDigest(BaseModel):
+    introduction: EmailIntroduction
+    ranked_articles: List[dict] = Field(description="Top 10 ranked articles with their details")
+
+
+EMAIL_PROMPT = """You are an expert email writer specializing in creating engaging, personalized AI news digests.
+
+Your role is to write a warm, professional introduction for a daily AI news digest email that:
+- Greets the user by name
+- Includes the current date
+- Provides a brief, engaging overview of what's coming in the top 10 ranked articles
+- Highlights the most interesting or important themes
+- Sets expectations for the content ahead
+
+Keep it concise (2-3 sentences for the introduction), friendly, and professional."""
+
+
+class EmailAgent:
+    def __init__(self, user_profile: dict):
+        self.client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        self.model = "openrouter/auto"
+        self.user_profile = user_profile
+
+    def generate_introduction(self, ranked_articles: List) -> EmailIntroduction:
+        if not ranked_articles:
+            return EmailIntroduction(
+                greeting=f"Hey {self.user_profile['name']}, here is your daily digest of AI news for {datetime.now().strftime('%B %d, %Y')}.",
+                introduction="No articles were ranked today."
+            )
+        
+        top_articles = ranked_articles[:10]
+        article_summaries = "\n".join([
+            f"{idx + 1}. {article.title if hasattr(article, 'title') else article.get('title', 'N/A')} (Score: {article.relevance_score if hasattr(article, 'relevance_score') else article.get('relevance_score', 0):.1f}/10)"
+            for idx, article in enumerate(top_articles)
+        ])
+        
+        current_date = datetime.now().strftime('%B %d, %Y')
+        user_prompt = f"""Create an email introduction for {self.user_profile['name']} for {current_date}.
+
+Top 10 ranked articles:
+{article_summaries}
+
+Generate a greeting and introduction that previews these articles."""
+
+        try:
+            response = self.client.responses.parse(
+                model=self.model,
+                instructions=EMAIL_PROMPT,
+                temperature=0.7,
+                input=user_prompt,
+                text_format=EmailIntroduction
+            )
+            
+            intro = response.output_parsed
+
+            if intro is None:
+                raise ValueError("Failed to parse EmailIntroduction from LLM response")
+
+            if not intro.greeting.startswith(f"Hey {self.user_profile['name']}"):
+                intro.greeting = f"Hey {self.user_profile['name']}, here is your daily digest of AI news for {current_date}."
+
+            return intro
+
+        except Exception as e:
+            print(f"Error generating introduction: {e}")
+            current_date = datetime.now().strftime('%B %d, %Y')
+            return EmailIntroduction(
+                greeting=f"Hey {self.user_profile['name']}, here is your daily digest of AI news for {current_date}.",
+                introduction="Here are the top 10 AI news articles ranked by relevance to your interests."
+            )
+
+    def create_email_digest(self, ranked_articles: List[dict], limit: int = 10) -> EmailDigest:
+        top_articles = ranked_articles[:limit]
+        introduction = self.generate_introduction(top_articles)
+        
+        return EmailDigest(
+            introduction=introduction,
+            ranked_articles=top_articles
+        )
+    
+    def create_email_digest_response(self, ranked_articles: List[RankedArticleDetail], total_ranked: int, limit: int = 10) -> EmailDigestResponse:
+        top_articles = ranked_articles[:limit]
+        introduction = self.generate_introduction(top_articles)
+        
+        return EmailDigestResponse(
+            introduction=introduction,
+            articles=top_articles,
+            total_ranked=total_ranked,
+            top_n=limit
+        )
+
+
+===== FILE: app\agent\__init__.py =====
+
+
+===== FILE: app\database\connection.py =====
+
+import os
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from dotenv import load_dotenv
+
+load_dotenv()
+
+def get_database_url() -> str:
+    user = os.getenv("POSTGRES_USER", "postgres")
+    password = os.getenv("POSTGRES_PASSWORD", "postgres")
+    host = os.getenv("POSTGRES_HOST", "localhost")
+    port = os.getenv("POSTGRES_PORT", "5432")
+    db = os.getenv("POSTGRES_DB", "ai_news_aggregator")
+    return f"postgresql://{user}:{password}@{host}:{port}/{db}"
+
+engine = create_engine(get_database_url())
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+def get_session():
+    return SessionLocal()
+
+
+===== FILE: app\database\create_tables.py =====
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+from app.database.models import Base
+from app.database.connection import engine
+
+if __name__ == "__main__":
+    Base.metadata.create_all(engine)
+    print("Tables created successfully")
+
+
+===== FILE: app\database\models.py =====
+
+from datetime import datetime
+from typing import Optional
+from sqlalchemy import Column, String, DateTime, Text
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+
+class YouTubeVideo(Base):
+    __tablename__ = "youtube_videos"
+    
+    video_id = Column(String, primary_key=True)
+    title = Column(String, nullable=False)
+    url = Column(String, nullable=False)
+    channel_id = Column(String, nullable=False)
+    published_at = Column(DateTime, nullable=False)
+    description = Column(Text)
+    transcript = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class OpenAIArticle(Base):
+    __tablename__ = "openai_articles"
+    
+    guid = Column(String, primary_key=True)
+    title = Column(String, nullable=False)
+    url = Column(String, nullable=False)
+    description = Column(Text)
+    published_at = Column(DateTime, nullable=False)
+    category = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AnthropicArticle(Base):
+    __tablename__ = "anthropic_articles"
+    
+    guid = Column(String, primary_key=True)
+    title = Column(String, nullable=False)
+    url = Column(String, nullable=False)
+    description = Column(Text)
+    published_at = Column(DateTime, nullable=False)
+    category = Column(String, nullable=True)
+    markdown = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Digest(Base):
+    __tablename__ = "digests"
+    
+    id = Column(String, primary_key=True)
+    article_type = Column(String, nullable=False)
+    article_id = Column(String, nullable=False)
+    url = Column(String, nullable=False)
+    title = Column(String, nullable=False)
+    summary = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+===== FILE: app\database\repository.py =====
+
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional, Dict, Any
+from sqlalchemy.orm import Session
+from .models import YouTubeVideo, OpenAIArticle, AnthropicArticle, Digest
+from .connection import get_session
+
+
+class Repository:
+    def __init__(self, session: Optional[Session] = None):
+        self.session = session or get_session()
+    
+    def create_youtube_video(self, video_id: str, title: str, url: str, channel_id: str, 
+                            published_at: datetime, description: str = "", transcript: Optional[str] = None) -> Optional[YouTubeVideo]:
+        existing = self.session.query(YouTubeVideo).filter_by(video_id=video_id).first()
+        if existing:
+            return None
+        video = YouTubeVideo(
+            video_id=video_id,
+            title=title,
+            url=url,
+            channel_id=channel_id,
+            published_at=published_at,
+            description=description,
+            transcript=transcript
+        )
+        self.session.add(video)
+        self.session.commit()
+        return video
+    
+    def create_openai_article(self, guid: str, title: str, url: str, published_at: datetime,
+                              description: str = "", category: Optional[str] = None) -> Optional[OpenAIArticle]:
+        existing = self.session.query(OpenAIArticle).filter_by(guid=guid).first()
+        if existing:
+            return None
+        article = OpenAIArticle(
+            guid=guid,
+            title=title,
+            url=url,
+            published_at=published_at,
+            description=description,
+            category=category
+        )
+        self.session.add(article)
+        self.session.commit()
+        return article
+    
+    def create_anthropic_article(self, guid: str, title: str, url: str, published_at: datetime,
+                                description: str = "", category: Optional[str] = None) -> Optional[AnthropicArticle]:
+        existing = self.session.query(AnthropicArticle).filter_by(guid=guid).first()
+        if existing:
+            return None
+        article = AnthropicArticle(
+            guid=guid,
+            title=title,
+            url=url,
+            published_at=published_at,
+            description=description,
+            category=category
+        )
+        self.session.add(article)
+        self.session.commit()
+        return article
+    
+    def bulk_create_youtube_videos(self, videos: List[dict]) -> int:
+        new_videos = []
+        for v in videos:
+            existing = self.session.query(YouTubeVideo).filter_by(video_id=v["video_id"]).first()
+            if not existing:
+                new_videos.append(YouTubeVideo(
+                    video_id=v["video_id"],
+                    title=v["title"],
+                    url=v["url"],
+                    channel_id=v.get("channel_id", ""),
+                    published_at=v["published_at"],
+                    description=v.get("description", ""),
+                    transcript=v.get("transcript")
+                ))
+        if new_videos:
+            self.session.add_all(new_videos)
+            self.session.commit()
+        return len(new_videos)
+    
+    def bulk_create_openai_articles(self, articles: List[dict]) -> int:
+        new_articles = []
+        for a in articles:
+            existing = self.session.query(OpenAIArticle).filter_by(guid=a["guid"]).first()
+            if not existing:
+                new_articles.append(OpenAIArticle(
+                    guid=a["guid"],
+                    title=a["title"],
+                    url=a["url"],
+                    published_at=a["published_at"],
+                    description=a.get("description", ""),
+                    category=a.get("category")
+                ))
+        if new_articles:
+            self.session.add_all(new_articles)
+            self.session.commit()
+        return len(new_articles)
+    
+    def bulk_create_anthropic_articles(self, articles: List[dict]) -> int:
+        new_articles = []
+        for a in articles:
+            existing = self.session.query(AnthropicArticle).filter_by(guid=a["guid"]).first()
+            if not existing:
+                new_articles.append(AnthropicArticle(
+                    guid=a["guid"],
+                    title=a["title"],
+                    url=a["url"],
+                    published_at=a["published_at"],
+                    description=a.get("description", ""),
+                    category=a.get("category")
+                ))
+        if new_articles:
+            self.session.add_all(new_articles)
+            self.session.commit()
+        return len(new_articles)
+    
+    def get_anthropic_articles_without_markdown(self, limit: Optional[int] = None) -> List[AnthropicArticle]:
+        query = self.session.query(AnthropicArticle).filter(AnthropicArticle.markdown.is_(None))
+        if limit:
+            query = query.limit(limit)
+        return query.all()
+    
+    def update_anthropic_article_markdown(self, guid: str, markdown: str) -> bool:
+        article = self.session.query(AnthropicArticle).filter_by(guid=guid).first()
+        if article:
+            article.markdown = markdown
+            self.session.commit()
+            return True
+        return False
+    
+    def get_youtube_videos_without_transcript(self, limit: Optional[int] = None) -> List[YouTubeVideo]:
+        query = self.session.query(YouTubeVideo).filter(YouTubeVideo.transcript.is_(None))
+        if limit:
+            query = query.limit(limit)
+        return query.all()
+    
+    def update_youtube_video_transcript(self, video_id: str, transcript: str) -> bool:
+        video = self.session.query(YouTubeVideo).filter_by(video_id=video_id).first()
+        if video:
+            video.transcript = transcript
+            self.session.commit()
+            return True
+        return False
+    
+    def get_articles_without_digest(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        articles = []
+        seen_ids = set()
+        
+        digests = self.session.query(Digest).all()
+        for d in digests:
+            seen_ids.add(f"{d.article_type}:{d.article_id}")
+        
+        youtube_videos = self.session.query(YouTubeVideo).filter(
+            YouTubeVideo.transcript.isnot(None),
+            YouTubeVideo.transcript != "__UNAVAILABLE__"
+        ).all()
+        for video in youtube_videos:
+            key = f"youtube:{video.video_id}"
+            if key not in seen_ids:
+                articles.append({
+                    "type": "youtube",
+                    "id": video.video_id,
+                    "title": video.title,
+                    "url": video.url,
+                    "content": video.transcript or video.description or "",
+                    "published_at": video.published_at
+                })
+        
+        openai_articles = self.session.query(OpenAIArticle).all()
+        for article in openai_articles:
+            key = f"openai:{article.guid}"
+            if key not in seen_ids:
+                articles.append({
+                    "type": "openai",
+                    "id": article.guid,
+                    "title": article.title,
+                    "url": article.url,
+                    "content": article.description or "",
+                    "published_at": article.published_at
+                })
+        
+        anthropic_articles = self.session.query(AnthropicArticle).filter(
+            AnthropicArticle.markdown.isnot(None)
+        ).all()
+        for article in anthropic_articles:
+            key = f"anthropic:{article.guid}"
+            if key not in seen_ids:
+                articles.append({
+                    "type": "anthropic",
+                    "id": article.guid,
+                    "title": article.title,
+                    "url": article.url,
+                    "content": article.markdown or article.description or "",
+                    "published_at": article.published_at
+                })
+        
+        if limit:
+            articles = articles[:limit]
+        
+        return articles
+    
+    def create_digest(self, article_type: str, article_id: str, url: str, title: str, summary: str, published_at: Optional[datetime] = None) -> Optional[Digest]:
+        digest_id = f"{article_type}:{article_id}"
+        existing = self.session.query(Digest).filter_by(id=digest_id).first()
+        if existing:
+            return None
+        
+        if published_at:
+            if published_at.tzinfo is None:
+                published_at = published_at.replace(tzinfo=timezone.utc)
+            created_at = published_at
+        else:
+            created_at = datetime.now(timezone.utc)
+        
+        digest = Digest(
+            id=digest_id,
+            article_type=article_type,
+            article_id=article_id,
+            url=url,
+            title=title,
+            summary=summary,
+            created_at=created_at
+        )
+        self.session.add(digest)
+        self.session.commit()
+        return digest
+    
+    def get_recent_digests(self, hours: int = 24) -> List[Dict[str, Any]]:
+        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=hours)
+        digests = self.session.query(Digest).filter(
+            Digest.created_at >= cutoff_time
+        ).order_by(Digest.created_at.desc()).all()
+        
+        return [
+            {
+                "id": d.id,
+                "article_type": d.article_type,
+                "article_id": d.article_id,
+                "url": d.url,
+                "title": d.title,
+                "summary": d.summary,
+                "created_at": d.created_at
+            }
+            for d in digests
+        ]
+
+
+===== FILE: app\database\__init__.py =====
+
+
+===== FILE: app\profiles\user_profile.py =====
+
+USER_PROFILE = {
+    "name": "Dave",
+    "title": "AI Engineer & Researcher",
+    "background": "Experienced AI engineer with deep interest in practical AI applications, research breakthroughs, and production-ready systems",
+    "interests": [
+        "Large Language Models (LLMs) and their applications",
+        "Retrieval-Augmented Generation (RAG) systems",
+        "AI agent architectures and frameworks",
+        "Multimodal AI and vision-language models",
+        "AI safety and alignment research",
+        "Production AI systems and MLOps",
+        "Real-world AI applications and case studies",
+        "Technical tutorials and implementation guides",
+        "Research papers with practical implications",
+        "AI infrastructure and scaling challenges"
+    ],
+    "preferences": {
+        "prefer_practical": True,
+        "prefer_technical_depth": True,
+        "prefer_research_breakthroughs": True,
+        "prefer_production_focus": True,
+        "avoid_marketing_hype": True
+    },
+    "expertise_level": "Advanced"
+}
+
+
+===== FILE: app\profiles\__init__.py =====
+
+
+===== FILE: app\scrapers\anthropic.py =====
+
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+
+import feedparser
+from docling.document_converter import DocumentConverter
+from pydantic import BaseModel
+
+
+class AnthropicArticle(BaseModel):
+    title: str
+    description: str
+    url: str
+    guid: str
+    published_at: datetime
+    category: Optional[str] = None
+
+
+class AnthropicScraper:
+    def __init__(self):
+        self.rss_urls = [
+            "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml",
+            "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_research.xml",
+            "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_engineering.xml",
+        ]
+        self.converter = DocumentConverter()
+
+    # ---------- SAFE STRING CONVERTER ----------
+    def _safe_str(self, value) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, list):
+            return str(value[0]) if value else ""
+        return str(value)
+
+    def get_articles(self, hours: int = 24) -> List[AnthropicArticle]:
+        now = datetime.now(timezone.utc)
+        cutoff_time = now - timedelta(hours=hours)
+
+        articles: List[AnthropicArticle] = []
+        seen_guids: set[str] = set()
+
+        for rss_url in self.rss_urls:
+            feed = feedparser.parse(rss_url)
+            if not feed.entries:
+                continue
+
+            for entry in feed.entries:
+                published_parsed = getattr(entry, "published_parsed", None)
+                if not published_parsed:
+                    continue
+
+                published_time = datetime(
+                    *published_parsed[:6],
+                    tzinfo=timezone.utc
+                )
+
+                if published_time < cutoff_time:
+                    continue
+
+                guid = self._safe_str(entry.get("id") or entry.get("link"))
+                if not guid or guid in seen_guids:
+                    continue
+
+                seen_guids.add(guid)
+
+                # ---------- SAFE FIELD EXTRACTION ----------
+                title = self._safe_str(entry.get("title"))
+                description = self._safe_str(entry.get("description"))
+                url = self._safe_str(entry.get("link"))
+
+                tags = entry.get("tags")
+                category: Optional[str] = None
+                if isinstance(tags, list) and len(tags) > 0:
+                    category = self._safe_str(tags[0].get("term"))
+
+                articles.append(
+                    AnthropicArticle(
+                        title=title,
+                        description=description,
+                        url=url,
+                        guid=guid,
+                        published_at=published_time,
+                        category=category,
+                    )
+                )
+
+        return articles
+
+    def url_to_markdown(self, url: str) -> Optional[str]:
+        try:
+            result = self.converter.convert(url)
+            return result.document.export_to_markdown()
+        except Exception:
+            return None
+
+
+if __name__ == "__main__":
+    scraper = AnthropicScraper()
+    articles = scraper.get_articles(hours=100)
+
+    if articles:
+        markdown = scraper.url_to_markdown(articles[0].url)
+        print(markdown)
+
+===== FILE: app\scrapers\openai.py =====
+
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+
+import feedparser
+from docling.document_converter import DocumentConverter
+from pydantic import BaseModel
+
+
+class OpenAIArticle(BaseModel):
+    title: str
+    description: str
+    url: str
+    guid: str
+    published_at: datetime
+    category: Optional[str] = None
+
+
+class OpenAIScraper:
+    def __init__(self):
+        self.rss_url = "https://openai.com/news/rss.xml"
+        self.converter = DocumentConverter()
+
+    def _safe_str(self, value) -> str:
+        """
+        Convert RSS values to a safe string.
+        Handles None, lists, and unknown types.
+        """
+        if value is None:
+            return ""
+        if isinstance(value, list):
+            return str(value[0]) if value else ""
+        return str(value)
+
+    def get_articles(self, hours: int = 24) -> List[OpenAIArticle]:
+        feed = feedparser.parse(self.rss_url)
+
+        if not feed.entries:
+            return []
+
+        now = datetime.now(timezone.utc)
+        cutoff_time = now - timedelta(hours=hours)
+
+        articles: List[OpenAIArticle] = []
+
+        for entry in feed.entries:
+            published_parsed = getattr(entry, "published_parsed", None)
+            if not published_parsed:
+                continue
+
+            published_time = datetime(
+                *published_parsed[:6],
+                tzinfo=timezone.utc
+            )
+
+            if published_time < cutoff_time:
+                continue
+
+            # ---- SAFE FIELD EXTRACTION (PYLANCE-SAFE) ----
+            title = self._safe_str(entry.get("title"))
+            description = self._safe_str(entry.get("description"))
+            url = self._safe_str(entry.get("link"))
+            guid = self._safe_str(entry.get("id") or entry.get("link"))
+
+            tags = entry.get("tags")
+            category: Optional[str] = None
+            if isinstance(tags, list) and len(tags) > 0:
+                category = self._safe_str(tags[0].get("term"))
+
+            articles.append(
+                OpenAIArticle(
+                    title=title,
+                    description=description,
+                    url=url,
+                    guid=guid,
+                    published_at=published_time,
+                    category=category,
+                )
+            )
+
+        return articles
+
+
+if __name__ == "__main__":
+    scraper = OpenAIScraper()
+    articles = scraper.get_articles(hours=50)
+
+    for article in articles:
+        print(article.title)
+
+===== FILE: app\scrapers\youtube.py =====
+
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+import os
+import feedparser
+from pydantic import BaseModel
+from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api._errors import TranscriptsDisabled, NoTranscriptFound
+from youtube_transcript_api.proxies import WebshareProxyConfig
+
+
+class Transcript(BaseModel):
+    text: str
+
+
+class ChannelVideo(BaseModel):
+    title: str
+    url: str
+    video_id: str
+    published_at: datetime
+    description: str
+    transcript: Optional[str] = None
+
+
+class YouTubeScraper:
+    def __init__(self):
+        proxy_config = None
+        proxy_username = os.getenv("PROXY_USERNAME")
+        proxy_password = os.getenv("PROXY_PASSWORD")
+        
+        if proxy_username and proxy_password:
+            proxy_config = WebshareProxyConfig(
+                proxy_username=proxy_username,
+                proxy_password=proxy_password
+            )
+        
+        self.transcript_api = YouTubeTranscriptApi(proxy_config=proxy_config)
+
+    def _get_rss_url(self, channel_id: str) -> str:
+        return f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+
+    def _extract_video_id(self, video_url: str) -> str:
+        if "youtube.com/watch?v=" in video_url:
+            return video_url.split("v=")[1].split("&")[0]
+        if "youtube.com/shorts/" in video_url:
+            return video_url.split("shorts/")[1].split("?")[0]
+        if "youtu.be/" in video_url:
+            return video_url.split("youtu.be/")[1].split("?")[0]
+        return video_url
+
+    def get_transcript(self, video_id: str) -> Optional[Transcript]:
+        try:
+            transcript = self.transcript_api.fetch(video_id)
+            text = " ".join([snippet.text for snippet in transcript.snippets])
+            return Transcript(text=text)
+        except (TranscriptsDisabled, NoTranscriptFound):
+            return None
+        except Exception:
+            return None
+
+    def get_latest_videos(self, channel_id: str, hours: int = 24) -> list[ChannelVideo]:
+        feed = feedparser.parse(self._get_rss_url(channel_id))
+        if not feed.entries:
+            return []
+        
+        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=hours)
+        videos = []
+        
+        for entry in feed.entries:
+            if "/shorts/" in entry.link:
+                continue
+            published_time = datetime(*entry.published_parsed[:6], tzinfo=timezone.utc)
+            if published_time >= cutoff_time:
+                video_id = self._extract_video_id(entry.link)
+                videos.append(ChannelVideo(
+                    title=entry.title,
+                    url=entry.link,
+                    video_id=video_id,
+                    published_at=published_time,
+                    description=entry.get("summary", "")
+                ))
+        
+        return videos
+
+    def scrape_channel(self, channel_id: str, hours: int = 150) -> list[ChannelVideo]:
+        videos = self.get_latest_videos(channel_id, hours)
+        result = []
+        for video in videos:
+            transcript = self.get_transcript(video.video_id)
+            result.append(video.model_copy(update={"transcript": transcript.text if transcript else None}))
+        return result
+    
+    
+    
+if __name__ == "__main__":
+    scraper = YouTubeScraper()
+    transcript: Transcript = scraper.get_transcript("jqd6_bbjhS8")
+    print(transcript.text)
+    channel_videos: List[ChannelVideo] = scraper.scrape_channel("UCn8ujwUInbJkBhffxqAPBVQ", hours=200)
+    
+
+===== FILE: app\scrapers\__init__.py =====
+
+
+===== FILE: app\services\email.py =====
+
+import os
+import smtplib
+import html
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from dotenv import load_dotenv
+import markdown
+
+load_dotenv()
+
+MY_EMAIL = os.getenv("MY_EMAIL")
+APP_PASSWORD = os.getenv("APP_PASSWORD")
+
+
+def send_email(subject: str, body_text: str, body_html: str = None, recipients: list = None):
+    if recipients is None:
+        if not MY_EMAIL:
+            raise ValueError("MY_EMAIL environment variable is not set")
+        recipients = [MY_EMAIL]
+    
+    recipients = [r for r in recipients if r is not None]
+    if not recipients:
+        raise ValueError("No valid recipients provided")
+    
+    if not MY_EMAIL:
+        raise ValueError("MY_EMAIL environment variable is not set")
+    if not APP_PASSWORD:
+        raise ValueError("APP_PASSWORD environment variable is not set")
+    
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = MY_EMAIL
+    msg["To"] = ", ".join(recipients)
+    
+    part1 = MIMEText(body_text, "plain")
+    msg.attach(part1)
+    
+    if body_html:
+        part2 = MIMEText(body_html, "html")
+        msg.attach(part2)
+    
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        smtp.login(MY_EMAIL, APP_PASSWORD)
+        smtp.sendmail(MY_EMAIL, recipients, msg.as_string())
+
+
+def markdown_to_html(markdown_text: str) -> str:
+    html = markdown.markdown(markdown_text, extensions=['extra', 'nl2br'])
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            line-height: 1.6;
+            color: #333;
+            max-width: 600px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #ffffff;
+        }}
+        h2 {{
+            font-size: 18px;
+            font-weight: 600;
+            color: #1a1a1a;
+            margin-top: 24px;
+            margin-bottom: 8px;
+            line-height: 1.4;
+        }}
+        h3 {{
+            font-size: 16px;
+            font-weight: 600;
+            color: #1a1a1a;
+            margin-top: 20px;
+            margin-bottom: 8px;
+            line-height: 1.4;
+        }}
+        p {{
+            margin: 8px 0;
+            color: #4a4a4a;
+        }}
+        strong {{
+            font-weight: 600;
+            color: #1a1a1a;
+        }}
+        em {{
+            font-style: italic;
+            color: #666;
+        }}
+        a {{
+            color: #0066cc;
+            text-decoration: none;
+            font-weight: 500;
+        }}
+        a:hover {{
+            text-decoration: underline;
+        }}
+        hr {{
+            border: none;
+            border-top: 1px solid #e5e5e5;
+            margin: 20px 0;
+        }}
+        .greeting {{
+            font-size: 16px;
+            font-weight: 500;
+            color: #1a1a1a;
+            margin-bottom: 12px;
+        }}
+        .introduction {{
+            color: #4a4a4a;
+            margin-bottom: 20px;
+        }}
+        .article-link {{
+            display: inline-block;
+            margin-top: 8px;
+            color: #0066cc;
+            font-size: 14px;
+        }}
+    </style>
+</head>
+<body>
+{html}
+</body>
+</html>"""
+
+
+def digest_to_html(digest_response) -> str:
+    from app.agent.email_agent import EmailDigestResponse
+    
+    if not isinstance(digest_response, EmailDigestResponse):
+        return markdown_to_html(digest_response.to_markdown() if hasattr(digest_response, 'to_markdown') else str(digest_response))
+    
+    html_parts = []
+    greeting_html = markdown.markdown(digest_response.introduction.greeting, extensions=['extra', 'nl2br'])
+    introduction_html = markdown.markdown(digest_response.introduction.introduction, extensions=['extra', 'nl2br'])
+    html_parts.append(f'<div class="greeting">{greeting_html}</div>')
+    html_parts.append(f'<div class="introduction">{introduction_html}</div>')
+    html_parts.append('<hr>')
+    
+    for article in digest_response.articles:
+        html_parts.append(f'<h3>{html.escape(article.title)}</h3>')
+        summary_html = markdown.markdown(article.summary, extensions=['extra', 'nl2br'])
+        html_parts.append(f'<div>{summary_html}</div>')
+        html_parts.append(f'<p><a href="{html.escape(article.url)}" class="article-link">Read more →</a></p>')
+        html_parts.append('<hr>')
+    
+    html_content = '\n'.join(html_parts)
+    
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            line-height: 1.6;
+            color: #333;
+            max-width: 600px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #ffffff;
+        }}
+        h3 {{
+            font-size: 16px;
+            font-weight: 600;
+            color: #1a1a1a;
+            margin-top: 20px;
+            margin-bottom: 8px;
+            line-height: 1.4;
+        }}
+        p {{
+            margin: 8px 0;
+            color: #4a4a4a;
+        }}
+        strong {{
+            font-weight: 600;
+            color: #1a1a1a;
+        }}
+        em {{
+            font-style: italic;
+            color: #666;
+        }}
+        a {{
+            color: #0066cc;
+            text-decoration: none;
+            font-weight: 500;
+        }}
+        a:hover {{
+            text-decoration: underline;
+        }}
+        hr {{
+            border: none;
+            border-top: 1px solid #e5e5e5;
+            margin: 20px 0;
+        }}
+        .greeting {{
+            font-size: 16px;
+            font-weight: 500;
+            color: #1a1a1a;
+            margin-bottom: 12px;
+        }}
+        .introduction {{
+            color: #4a4a4a;
+            margin-bottom: 20px;
+        }}
+        .article-link {{
+            display: inline-block;
+            margin-top: 8px;
+            color: #0066cc;
+            font-size: 14px;
+        }}
+        .greeting p {{
+            margin: 0;
+        }}
+        .introduction p {{
+            margin: 0;
+        }}
+        div {{
+            margin: 8px 0;
+            color: #4a4a4a;
+        }}
+        div p {{
+            margin: 4px 0;
+        }}
+    </style>
+</head>
+<body>
+{html_content}
+</body>
+</html>"""
+
+
+def send_email_to_self(subject: str, body: str):
+    if not MY_EMAIL:
+        raise ValueError("MY_EMAIL environment variable is not set. Please set it in your .env file.")
+    send_email(subject, body, recipients=[MY_EMAIL])
+
+
+if __name__ == "__main__":
+    send_email_to_self("Test from Python", "Hello from my script.")
+===== FILE: app\services\process_anthropic.py =====
+
+from typing import Optional
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+
+from app.scrapers.anthropic import AnthropicScraper
+from app.database.repository import Repository
+
+
+def process_anthropic_markdown(limit: Optional[int] = None) -> dict:
+    scraper = AnthropicScraper()
+    repo = Repository()
+    
+    articles = repo.get_anthropic_articles_without_markdown(limit=limit)
+    processed = 0
+    failed = 0
+    
+    for article in articles:
+        markdown = scraper.url_to_markdown(article.url)
+        try:
+            if markdown:
+                repo.update_anthropic_article_markdown(article.guid, markdown)
+                processed += 1
+            else:
+                failed += 1
+        except Exception as e:
+            failed += 1
+            print(f"Error processing article {article.guid}: {e}")
+            continue
+    
+    return {
+        "total": len(articles),
+        "processed": processed,
+        "failed": failed
+    }
+
+
+if __name__ == "__main__":
+    result = process_anthropic_markdown()
+    print(f"Total articles: {result['total']}")
+    print(f"Processed: {result['processed']}")
+    print(f"Failed: {result['failed']}")
+
+
+===== FILE: app\services\process_curator.py =====
+
+import logging
+import sys
+from pathlib import Path
+from dotenv import load_dotenv
+
+load_dotenv()
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+from app.agent.curator_agent import CuratorAgent
+from app.profiles.user_profile import USER_PROFILE
+from app.database.repository import Repository
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
+
+def curate_digests(hours: int = 24) -> dict:
+    curator = CuratorAgent(USER_PROFILE)
+    repo = Repository()
+    
+    digests = repo.get_recent_digests(hours=hours)
+    total = len(digests)
+    
+    if total == 0:
+        logger.warning(f"No digests found from the last {hours} hours")
+        return {"total": 0, "ranked": 0}
+    
+    logger.info(f"Curating {total} digests from the last {hours} hours")
+    logger.info(f"User profile: {USER_PROFILE['name']} - {USER_PROFILE['background']}")
+    
+    ranked_articles = curator.rank_digests(digests)
+    
+    if not ranked_articles:
+        logger.error("Failed to rank digests")
+        return {"total": total, "ranked": 0}
+    
+    logger.info(f"Successfully ranked {len(ranked_articles)} articles")
+    logger.info("\n=== Top 10 Ranked Articles ===")
+    
+    for article in ranked_articles[:10]:
+        digest = next((d for d in digests if d["id"] == article.digest_id), None)
+        if digest:
+            logger.info(f"\nRank {article.rank} | Score: {article.relevance_score:.1f}/10.0")
+            logger.info(f"Title: {digest['title']}")
+            logger.info(f"Type: {digest['article_type']}")
+            logger.info(f"Reasoning: {article.reasoning}")
+    
+    return {
+        "total": total,
+        "ranked": len(ranked_articles),
+        "articles": [
+            {
+                "digest_id": a.digest_id,
+                "rank": a.rank,
+                "relevance_score": a.relevance_score,
+                "reasoning": a.reasoning
+            }
+            for a in ranked_articles
+        ]
+    }
+
+
+if __name__ == "__main__":
+    result = curate_digests(hours=24)
+    print(f"\n=== Curation Results ===")
+    print(f"Total digests: {result['total']}")
+    print(f"Ranked: {result['ranked']}")
+
+
+===== FILE: app\services\process_digest.py =====
+
+from typing import Optional
+import logging
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+from app.agent.digest_agent import DigestAgent
+from app.database.repository import Repository
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
+
+def process_digests(limit: Optional[int] = None) -> dict:
+    agent = DigestAgent()
+    repo = Repository()
+    
+    articles = repo.get_articles_without_digest(limit=limit)
+    total = len(articles)
+    processed = 0
+    failed = 0
+    
+    logger.info(f"Starting digest processing for {total} articles")
+    
+    for idx, article in enumerate(articles, 1):
+        article_type = article["type"]
+        article_id = article["id"]
+        article_title = article["title"][:60] + "..." if len(article["title"]) > 60 else article["title"]
+        
+        logger.info(f"[{idx}/{total}] Processing {article_type}: {article_title} (ID: {article_id})")
+        
+        try:
+            digest_result = agent.generate_digest(
+                title=article["title"],
+                content=article["content"],
+                article_type=article_type
+            )
+            
+            if digest_result:
+                repo.create_digest(
+                    article_type=article_type,
+                    article_id=article_id,
+                    url=article["url"],
+                    title=digest_result.title,
+                    summary=digest_result.summary,
+                    published_at=article.get("published_at")
+                )
+                processed += 1
+                logger.info(f"✓ Successfully created digest for {article_type} {article_id}")
+            else:
+                failed += 1
+                logger.warning(f"✗ Failed to generate digest for {article_type} {article_id}")
+        except Exception as e:
+            failed += 1
+            logger.error(f"✗ Error processing {article_type} {article_id}: {e}")
+    
+    logger.info(f"Processing complete: {processed} processed, {failed} failed out of {total} total")
+    
+    return {
+        "total": total,
+        "processed": processed,
+        "failed": failed
+    }
+
+
+if __name__ == "__main__":
+    result = process_digests()
+    print(f"Total articles: {result['total']}")
+    print(f"Processed: {result['processed']}")
+    print(f"Failed: {result['failed']}")
+
+
+===== FILE: app\services\process_email.py =====
+
+import logging
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from app.agent.email_agent import EmailAgent, RankedArticleDetail, EmailDigestResponse
+from app.agent.curator_agent import CuratorAgent
+from app.profiles.user_profile import USER_PROFILE
+from app.database.repository import Repository
+from app.services.email import send_email, digest_to_html
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
+
+def generate_email_digest(hours: int = 24, top_n: int = 10) -> EmailDigestResponse:
+    curator = CuratorAgent(USER_PROFILE)
+    email_agent = EmailAgent(USER_PROFILE)
+    repo = Repository()
+    
+    digests = repo.get_recent_digests(hours=hours)
+    total = len(digests)
+    
+    if total == 0:
+        logger.warning(f"No digests found from the last {hours} hours")
+        raise ValueError("No digests available")
+    
+    logger.info(f"Ranking {total} digests for email generation")
+    ranked_articles = curator.rank_digests(digests)
+    
+    if not ranked_articles:
+        logger.error("Failed to rank digests")
+        raise ValueError("Failed to rank articles")
+    
+    logger.info(f"Generating email digest with top {top_n} articles")
+    
+    article_details = [
+        RankedArticleDetail(
+            digest_id=a.digest_id,
+            rank=a.rank,
+            relevance_score=a.relevance_score,
+            reasoning=a.reasoning,
+            title=next((d["title"] for d in digests if d["id"] == a.digest_id), ""),
+            summary=next((d["summary"] for d in digests if d["id"] == a.digest_id), ""),
+            url=next((d["url"] for d in digests if d["id"] == a.digest_id), ""),
+            article_type=next((d["article_type"] for d in digests if d["id"] == a.digest_id), "")
+        )
+        for a in ranked_articles
+    ]
+    
+    email_digest = email_agent.create_email_digest_response(
+        ranked_articles=article_details,
+        total_ranked=len(ranked_articles),
+        limit=top_n
+    )
+    
+    logger.info("Email digest generated successfully")
+    logger.info(f"\n=== Email Introduction ===")
+    logger.info(email_digest.introduction.greeting)
+    logger.info(f"\n{email_digest.introduction.introduction}")
+    
+    return email_digest
+
+
+def send_digest_email(hours: int = 24, top_n: int = 10) -> dict:
+    try:
+        result = generate_email_digest(hours=hours, top_n=top_n)
+        markdown_content = result.to_markdown()
+        html_content = digest_to_html(result)
+        
+        subject = f"Daily AI News Digest - {result.introduction.greeting.split('for ')[-1] if 'for ' in result.introduction.greeting else 'Today'}"
+        
+        send_email(
+            subject=subject,
+            body_text=markdown_content,
+            body_html=html_content
+        )
+        
+        logger.info("Email sent successfully!")
+        return {
+            "success": True,
+            "subject": subject,
+            "articles_count": len(result.articles)
+        }
+    except ValueError as e:
+        logger.error(f"Error sending email: {e}")
+        return {
+            "success": False,
+            "error": str(e)
+        }
+
+
+if __name__ == "__main__":
+    result = send_digest_email(hours=24, top_n=10)
+    if result["success"]:
+        print("\n=== Email Digest Sent ===")
+        print(f"Subject: {result['subject']}")
+        print(f"Articles: {result['articles_count']}")
+    else:
+        print(f"Error: {result['error']}")
+
+
+===== FILE: app\services\process_youtube.py =====
+
+from typing import Optional
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+from app.scrapers.youtube import YouTubeScraper
+from app.database.repository import Repository
+
+
+TRANSCRIPT_UNAVAILABLE_MARKER = "__UNAVAILABLE__"
+
+
+def process_youtube_transcripts(limit: Optional[int] = None) -> dict:
+    scraper = YouTubeScraper()
+    repo = Repository()
+    
+    videos = repo.get_youtube_videos_without_transcript(limit=limit)
+    processed = 0
+    unavailable = 0
+    failed = 0
+    
+    for video in videos:
+        try:
+            transcript_result = scraper.get_transcript(video.video_id)
+            if transcript_result:
+                repo.update_youtube_video_transcript(video.video_id, transcript_result.text)
+                processed += 1
+            else:
+                repo.update_youtube_video_transcript(video.video_id, TRANSCRIPT_UNAVAILABLE_MARKER)
+                unavailable += 1
+        except Exception as e:
+            repo.update_youtube_video_transcript(video.video_id, TRANSCRIPT_UNAVAILABLE_MARKER)
+            unavailable += 1
+            print(f"Error processing video {video.video_id}: {e}")
+    
+    return {
+        "total": len(videos),
+        "processed": processed,
+        "unavailable": unavailable,
+        "failed": failed
+    }
+
+
+if __name__ == "__main__":
+    result = process_youtube_transcripts()
+    print(f"Total videos: {result['total']}")
+    print(f"Processed: {result['processed']}")
+    print(f"Unavailable: {result['unavailable']}")
+    print(f"Failed: {result['failed']}")
+
+
+===== FILE: app\services\__init__.py =====
+
